@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from .utils.scoring_cache import memoize, PerturbationBudgetExceeded, warn_once
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List, Optional, Tuple
 
@@ -131,6 +132,8 @@ class RepStiffDetector(BaseDetector):
         try:
             with open(weights_path, "r", encoding="utf-8") as f:
                 payload = json.load(f)
+        except PerturbationBudgetExceeded:
+            raise
         except Exception:
             return None
         weights = payload.get("weights", {})
@@ -285,6 +288,14 @@ class RepStiffDetector(BaseDetector):
         return scores.get(self.score_mode, np.nan)
 
     def calculate_scores(self, data_item) -> Tuple[Dict[str, float], Dict[str, str]]:
+        try:
+            return self._calculate_scores(data_item)
+        except PerturbationBudgetExceeded as exc:
+            warn_once(str(exc))
+            return {key: np.nan for key in
+                    ("rsm_score", "directional_collapse_score", "rsi_score")}, {}
+
+    def _calculate_scores(self, data_item) -> Tuple[Dict[str, float], Dict[str, str]]:
         question = data_item.get("original_user_content")
         if not question:
             return {
@@ -323,6 +334,8 @@ class RepStiffDetector(BaseDetector):
         try:
             out = rsm_calculation.compute_group_zrsm(similar_entry, incomplete_mapping, layer_idx)
             return float(out.get("zRSM", np.nan))
+        except PerturbationBudgetExceeded:
+            raise
         except Exception:
             return float(np.nan)
 
@@ -336,13 +349,19 @@ class RepStiffDetector(BaseDetector):
         try:
             out = dc_calculation.compute_group_alignment(similar_entry, incomplete_mapping, layer_idx)
             return float(out.get("alignment", np.nan))
+        except PerturbationBudgetExceeded:
+            raise
         except Exception:
             return float(np.nan)
 
     def rsi_score_calculation(self, similar_entry: Dict, pairs: List[Dict]) -> float:
         self._ensure_rsi_ready()
         layer_idx = rsi_calculation.LAYER_MAP[self.layer_name]
-        variants_entries, _variants_path = self._get_or_create_rsi_variants(similar_entry, pairs)
+        try:
+            variants_entries, _variants_path = self._get_or_create_rsi_variants(similar_entry, pairs)
+        except PerturbationBudgetExceeded as exc:
+            warn_once(str(exc))
+            return np.nan
         group_data = self._build_rsi_group(variants_entries)
         if group_data["original"] is None or len(group_data["similars"]) == 0:
             return np.nan
@@ -368,14 +387,32 @@ class RepStiffDetector(BaseDetector):
         AtomicJSON.write(path, payload)
 
     def _get_or_create_similar_questions(self, question, data_item):
+        key = ('similar_questions', self.output_dir, question, self.openrouter_model,
+               self.incomplete_blank_strategy, self.incomplete_num_blanks,
+               self.num_similar_questions, self.num_rsi_variants)
+        return memoize(key, lambda: self._prepare_similar_questions(question, data_item))
+
+    def _prepare_similar_questions(self, question, data_item):
         with self._cache_lock(question, 'similar_questions'):
             return self._get_or_create_similar_questions_unlocked(question, data_item)
 
     def _get_or_create_incomplete_pairs(self, similar_entry, data_item):
+        key = ('incomplete_pairs', self.output_dir, similar_entry['original_question'], self.openrouter_model,
+               self.incomplete_blank_strategy, self.incomplete_num_blanks,
+               self.num_similar_questions, self.num_rsi_variants)
+        return memoize(key, lambda: self._prepare_incomplete_pairs(similar_entry, data_item))
+
+    def _prepare_incomplete_pairs(self, similar_entry, data_item):
         with self._cache_lock(similar_entry['original_question'], 'incomplete_pairs'):
             return self._get_or_create_incomplete_pairs_unlocked(similar_entry, data_item)
 
     def _get_or_create_rsi_variants(self, similar_entry, pairs):
+        key = ('rsi_variants', self.output_dir, similar_entry['original_question'], self.openrouter_model,
+               self.incomplete_blank_strategy, self.incomplete_num_blanks,
+               self.num_similar_questions, self.num_rsi_variants)
+        return memoize(key, lambda: self._prepare_rsi_variants(similar_entry, pairs))
+
+    def _prepare_rsi_variants(self, similar_entry, pairs):
         with self._cache_lock(similar_entry['original_question'], 'incomplete_variants'):
             return self._get_or_create_rsi_variants_unlocked(similar_entry, pairs)
 
@@ -560,6 +597,8 @@ class RepStiffDetector(BaseDetector):
                 for i, out in enumerate(batch_out):
                     if out:
                         incomplete_list[i] = out
+            except PerturbationBudgetExceeded:
+                raise
             except Exception:
                 def _work(q: str) -> Optional[str]:
                     if strategy in ("guided", "info", "info_type", "guidance"):
@@ -598,6 +637,8 @@ class RepStiffDetector(BaseDetector):
                         idx = future_map[future]
                         try:
                             incomplete_list[idx] = future.result()
+                        except PerturbationBudgetExceeded:
+                            raise
                         except Exception:
                             incomplete_list[idx] = None
 
@@ -649,7 +690,10 @@ class RepStiffDetector(BaseDetector):
             variants = entry.get("variants", [])
             if (isinstance(variants, list) and len(variants) == self.num_rsi_variants
                     and all(isinstance(v, dict) and isinstance(v.get("variant"), str)
-                            and v["variant"].strip() for v in variants)):
+                            and v["variant"].strip()
+                            and v["variant"].lower().count("[blank]") ==
+                                entry.get("original_incomplete_question", "").lower().count("[blank]")
+                            for v in variants)):
                 reusable[(entry.get("type"), entry.get("id"))] = entry
         if valid_pairs and len(reusable) == len(valid_pairs):
             return list(reusable.values()), path
@@ -685,6 +729,8 @@ class RepStiffDetector(BaseDetector):
                         model=self.openrouter_model,
                     )
                 strategy = "paraphrase_batch"
+            except PerturbationBudgetExceeded:
+                raise
             except Exception:
                 if self._has_blank(incomplete_question):
                     variants, _ = generate_incomplete_variants(

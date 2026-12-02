@@ -3,6 +3,12 @@ import os
 import json
 import argparse
 import requests
+try:
+    from .scoring_cache import post, check_budget, PerturbationBudgetExceeded
+    from .structured_output import json_array_completion, array_output_token_budget
+except ImportError:  # standalone utility
+    from scoring_cache import post, check_budget, PerturbationBudgetExceeded
+    from structured_output import json_array_completion, array_output_token_budget
 from pathlib import Path
 import time
 import random
@@ -24,6 +30,7 @@ OPENROUTER_QUIET = os.getenv("OPENROUTER_QUIET", "0") == "1"
 
 
 def _sleep_with_backoff(attempt: int) -> None:
+    check_budget()
     base = min(OPENROUTER_RETRY_MAX_SECONDS, OPENROUTER_RETRY_BASE_SECONDS * (2 ** attempt))
     jitter = 0.5 + random.random()  # [0.5, 1.5)
     time.sleep(base * jitter)
@@ -33,7 +40,7 @@ def _openrouter_chat_completion_content(*, headers: dict, data: dict) -> str:
     last_err: Exception | None = None
     for attempt in range(OPENROUTER_MAX_RETRIES + 1):
         try:
-            response = requests.post(
+            response = post(
                 "https://openrouter.ai/api/v1/chat/completions",
                 headers=headers,
                 json=data,
@@ -48,6 +55,8 @@ def _openrouter_chat_completion_content(*, headers: dict, data: dict) -> str:
             if not isinstance(content, str) or not content.strip():
                 raise ValueError("Empty/non-string OpenRouter content")
             return content
+        except PerturbationBudgetExceeded:
+            raise
         except Exception as e:
             last_err = e
             if attempt >= OPENROUTER_MAX_RETRIES:
@@ -66,6 +75,8 @@ def _parse_json_array_fallback(content: str) -> list[str]:
             arr = json.loads(json_str)
             if isinstance(arr, list):
                 return [str(x).strip() for x in arr if str(x).strip()]
+    except PerturbationBudgetExceeded:
+        raise
     except Exception:
         pass
     # Fallback: split by newlines
@@ -186,7 +197,7 @@ Format your response as:
             }
         ],
         "temperature": 0.8,
-        "max_tokens": 4000
+        "max_tokens": array_output_token_budget([original_question], copies=num_questions, minimum=4000)
     }
 
     # Try multiple times if we can't parse enough outputs (or response is truncated).
@@ -194,7 +205,7 @@ Format your response as:
     for attempt in range(OPENROUTER_MAX_RETRIES + 1):
         if not OPENROUTER_QUIET:
             print("\nCalling OpenRouter API with gpt-4o-mini...")
-        content = _openrouter_chat_completion_content(headers=headers, data=data)
+        content = json_array_completion(_openrouter_chat_completion_content, headers=headers, data=data, expected_count=num_questions)
         similar_questions = _parse_json_array_fallback(content)
         if len(similar_questions) >= max(1, num_questions):
             return similar_questions[:num_questions]
@@ -275,6 +286,8 @@ def main():
     try:
         questions = load_dataset(args.dataset)
         print(f"Found {len(questions)} questions in dataset")
+    except PerturbationBudgetExceeded:
+        raise
     except Exception as e:
         print(f"Error loading dataset: {e}")
         return
@@ -309,6 +322,8 @@ def main():
             try:
                 q_idx, original_question, similar_questions = fut.result()
                 results_by_idx[q_idx] = (original_question, similar_questions)
+            except PerturbationBudgetExceeded:
+                raise
             except Exception as e:
                 results_by_idx[i] = (None, e)
 

@@ -12,7 +12,7 @@ class MinkDetector(BaseDetector):
         return self.name
         
     def get_direction(self):
-        return 1 # Higher score is more suspicious
+        return 1 if self.use_plus_plus else -1 # Ordinary Min-K returns negative log-likelihood
 
     def calculate_score(self, data_item):
         greedy_result = data_item.get('original_greedy_results', [{}])[0]
@@ -36,7 +36,9 @@ class MinkDetector(BaseDetector):
                 # If generation stage failed to calculate for some reason, return NaN
                 return np.nan
 
-            token_log_probs = np.array(actual_logprobs)
+            # Moments and sampled log probabilities must use the same approximation.
+            adjusted = greedy_result.get('mink_logprobs') or actual_logprobs
+            token_log_probs = np.array(adjusted, dtype=float)
             min_len = min(len(token_log_probs), len(mus))
             
             # Ensure sufficient data for slicing and calculation

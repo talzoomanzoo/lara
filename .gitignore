@@ -9,3 +9,25 @@
 **/__pycache__/**
 **/outputs/
 **/benchmarks/
+
+# Local credentials (keep example configuration files shareable).
+.env
+.env.*
+!.env.example
+!.env.template
+
+# Python and model-runtime caches.
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.cache/
+/torchinductor_*/
+
+# Python tempfile directories created in the repository root.
+/tmp????????/
+
+# Scheduler output from the KMMLU launchers and default Slurm jobs.
+/kmmlu_*-[0-9]*.out
+/kmmlu_*-[0-9]*.err
+slurm-*.out
+slurm-*.err

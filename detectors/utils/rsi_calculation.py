@@ -120,20 +120,11 @@ def extract_representation(
     Extract representation f_l(Q) for question Q at layer l.
     Uses mean-pooling over tokens (stable).
     """
-    inputs = tokenizer(
-        text,
-        return_tensors="pt",
-        padding=False,
-        truncation=True,
-    ).to(DEVICE)
-
-    outputs = model(**inputs, output_hidden_states=True)
-    # hidden_states[0] is the embedding output; layer_idx numbers transformer blocks.
-    hidden = outputs.hidden_states[layer_idx + 1]  # (1, T, D)
-
-    # Mean pooling over tokens
-    rep = hidden.mean(dim=1).squeeze(0)  # (D,)
-    return rep
+    try:
+        from .scoring_cache import representation
+    except ImportError:  # standalone utility
+        from scoring_cache import representation
+    return representation(model, tokenizer, DEVICE, text, layer_idx)
 
 #extract 
 @torch.no_grad()

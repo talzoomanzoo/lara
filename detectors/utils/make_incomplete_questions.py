@@ -3,6 +3,12 @@ import os
 import json
 import argparse
 import requests
+try:
+    from .scoring_cache import post, check_budget, PerturbationBudgetExceeded
+    from .structured_output import json_array_completion, array_output_token_budget
+except ImportError:  # standalone utility
+    from scoring_cache import post, check_budget, PerturbationBudgetExceeded
+    from structured_output import json_array_completion, array_output_token_budget
 from pathlib import Path
 import time
 import random
@@ -21,6 +27,7 @@ OPENROUTER_INCOMPLETE_WORKERS = int(os.getenv("OPENROUTER_INCOMPLETE_WORKERS", "
 
 
 def _sleep_with_backoff(attempt: int) -> None:
+    check_budget()
     base = min(OPENROUTER_RETRY_MAX_SECONDS, OPENROUTER_RETRY_BASE_SECONDS * (2 ** attempt))
     jitter = 0.5 + random.random()  # [0.5, 1.5)
     time.sleep(base * jitter)
@@ -30,7 +37,7 @@ def _openrouter_chat_completion_content(*, headers: dict, data: dict) -> str:
     last_err = None
     for attempt in range(OPENROUTER_MAX_RETRIES + 1):
         try:
-            response = requests.post(
+            response = post(
                 "https://openrouter.ai/api/v1/chat/completions",
                 headers=headers,
                 json=data,
@@ -45,6 +52,8 @@ def _openrouter_chat_completion_content(*, headers: dict, data: dict) -> str:
             if not isinstance(content, str) or not content.strip():
                 raise ValueError("Empty/non-string OpenRouter content")
             return content
+        except PerturbationBudgetExceeded:
+            raise
         except Exception as e:
             last_err = e
             if attempt >= OPENROUTER_MAX_RETRIES:
@@ -311,7 +320,8 @@ def generate_incomplete_questions_with_guidance_batch(
     if not questions:
         return []
 
-    numbered_questions = "\n".join([f"{i+1}. {q}" for i, q in enumerate(questions)])
+    # JSON boundaries keep numbered subparts/options inside their parent question.
+    numbered_questions = json.dumps(questions, ensure_ascii=False)
     prompt = f"""You are a question editor that creates incomplete versions of math problems for training purposes.
 
 Given a list of complete math problems, your task is to:
@@ -326,8 +336,11 @@ Rules:
 - Keep the rest of each problem intact and readable
 - The incomplete problems should still be understandable, just unsolvable without the missing info
 
-Problems:
+Problems (JSON array; each element is one complete problem, including all subparts and answer choices):
 {numbered_questions}
+
+There are exactly {len(questions)} input problems. Return exactly {len(questions)} strings.
+Do not split numbered subparts or answer choices into separate output items.
 
 Output ONLY a JSON array of strings with the same length and order as the input list.
 """
@@ -348,12 +361,12 @@ Output ONLY a JSON array of strings with the same length and order as the input 
             }
         ],
         "temperature": 0.3,
-        "max_tokens": 4000
+        "max_tokens": array_output_token_budget(questions, minimum=4000)
     }
 
     last = None
     for attempt in range(OPENROUTER_MAX_RETRIES + 1):
-        content = _openrouter_chat_completion_content(headers=headers, data=data)
+        content = json_array_completion(_openrouter_chat_completion_content, headers=headers, data=data, expected_count=len(questions))
         try:
             start_idx = content.find('[')
             end_idx = content.rfind(']') + 1
@@ -365,6 +378,8 @@ Output ONLY a JSON array of strings with the same length and order as the input 
             if not isinstance(incomplete_questions, list):
                 raise ValueError("Batch response is not a JSON array")
             return incomplete_questions
+        except PerturbationBudgetExceeded:
+            raise
         except Exception as e:
             last = e
             if attempt >= OPENROUTER_MAX_RETRIES:
@@ -396,7 +411,8 @@ def generate_incomplete_questions_by_importance_batch(
         # Degenerate ablation: no blanks -> return originals.
         return list(questions)
 
-    numbered_questions = "\n".join([f"{i+1}. {q}" for i, q in enumerate(questions)])
+    # JSON boundaries keep numbered subparts/options inside their parent question.
+    numbered_questions = json.dumps(questions, ensure_ascii=False)
     prompt = f"""You are a question editor that creates incomplete versions of math problems.
 
 Given each complete problem, replace the most important word(s) or short phrase(s) (1-3 words)
@@ -411,8 +427,11 @@ Hard constraints (must follow):
 - Do NOT add or remove other information. Keep the rest of the text unchanged except for the blanks.
 - Do NOT output anything except the JSON array.
 
-Problems:
+Problems (JSON array; each element is one complete problem, including all subparts and answer choices):
 {numbered_questions}
+
+There are exactly {len(questions)} input problems. Return exactly {len(questions)} strings.
+Do not split numbered subparts or answer choices into separate output items.
 """
 
     headers = {
@@ -426,12 +445,12 @@ Problems:
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.3,
-        "max_tokens": 4000,
+        "max_tokens": array_output_token_budget(questions, minimum=4000),
     }
 
     last = None
     for attempt in range(OPENROUTER_MAX_RETRIES + 1):
-        content = _openrouter_chat_completion_content(headers=headers, data=data)
+        content = json_array_completion(_openrouter_chat_completion_content, headers=headers, data=data, expected_count=len(questions))
         try:
             start_idx = content.find('[')
             end_idx = content.rfind(']') + 1
@@ -451,6 +470,8 @@ Problems:
                 if s.count("[BLANK]") != num_blanks:
                     raise ValueError("Incorrect [BLANK] count in output")
             return out
+        except PerturbationBudgetExceeded:
+            raise
         except Exception as e:
             last = e
             if attempt >= OPENROUTER_MAX_RETRIES:
@@ -572,11 +593,13 @@ Output ONLY a JSON array of strings with the same length and order as the input.
     last = None
     for attempt in range(OPENROUTER_MAX_RETRIES + 1):
         try:
-            content = _openrouter_chat_completion_content(headers=headers, data=data)
+            content = json_array_completion(_openrouter_chat_completion_content, headers=headers, data=data, expected_count=len(qs))
             llm_out = _parse_json_string_array(content, expected_len=len(qs))
             for pos, out in zip(idxs, llm_out):
                 results[pos] = out
             return results  # type: ignore[return-value]
+        except PerturbationBudgetExceeded:
+            raise
         except Exception as e:
             last = e
             if attempt >= OPENROUTER_MAX_RETRIES:
@@ -628,9 +651,11 @@ Output ONLY a JSON array of strings with the same length and order as the input.
 
     last = None
     for attempt in range(OPENROUTER_MAX_RETRIES + 1):
-        content = _openrouter_chat_completion_content(headers=headers, data=data)
+        content = json_array_completion(_openrouter_chat_completion_content, headers=headers, data=data, expected_count=len(questions))
         try:
             return _parse_json_string_array(content, expected_len=len(questions))
+        except PerturbationBudgetExceeded:
+            raise
         except Exception as e:
             last = e
             if attempt >= OPENROUTER_MAX_RETRIES:
@@ -679,9 +704,11 @@ Output ONLY a JSON array of strings with the same length and order as the input.
 
     last = None
     for attempt in range(OPENROUTER_MAX_RETRIES + 1):
-        content = _openrouter_chat_completion_content(headers=headers, data=data)
+        content = json_array_completion(_openrouter_chat_completion_content, headers=headers, data=data, expected_count=len(questions))
         try:
             return _parse_json_string_array(content, expected_len=len(questions))
+        except PerturbationBudgetExceeded:
+            raise
         except Exception as e:
             last = e
             if attempt >= OPENROUTER_MAX_RETRIES:
@@ -833,6 +860,8 @@ def main():
                     questions.append(q_dict)
             source_info = args.input
             print(f"Found {len(questions)} questions in file")
+        except PerturbationBudgetExceeded:
+            raise
         except Exception as e:
             print(f"Error loading file: {e}")
             return
@@ -849,6 +878,8 @@ def main():
             question_data = dataset_questions[args.question_id]
             questions = [extract_question_text(question_data)]
             source_info = f"{args.dataset}_q{args.question_id}"
+        except PerturbationBudgetExceeded:
+            raise
         except Exception as e:
             print(f"Error loading dataset: {e}")
             return
@@ -874,6 +905,8 @@ def main():
         try:
             info_to_remove = identify_information_to_remove(first_question_text, args.model)
             print(f"  ✓ Will remove: '{info_to_remove}' from all questions")
+        except PerturbationBudgetExceeded:
+            raise
         except Exception as e:
             print(f"  ✗ Error identifying information: {e}")
             print(f"  → Falling back to non-consistent mode")
@@ -908,6 +941,8 @@ def main():
             )
             if len(batch_incomplete) != len(texts):
                 batch_incomplete = None
+        except PerturbationBudgetExceeded:
+            raise
         except Exception:
             batch_incomplete = None
 
@@ -952,6 +987,8 @@ def main():
                 idx = futs[fut]
                 try:
                     results[idx] = fut.result()
+                except PerturbationBudgetExceeded:
+                    raise
                 except Exception as e:
                     results[idx] = e
 

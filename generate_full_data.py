@@ -276,7 +276,7 @@ class EvaluationDataset:
 
 
     @staticmethod
-    def load_evaluation_tasks(data_path: str) -> pd.DataFrame:
+    def load_evaluation_tasks(data_path: str, unlabeled: bool = False) -> pd.DataFrame:
         """Load explicitly labeled evaluation inputs from a file or directory."""
         path = Path(data_path)
         if path.is_file():
@@ -295,11 +295,13 @@ class EvaluationDataset:
                 frame = pd.read_json(file, lines=True)
             else:
                 raise ValueError(f"Unsupported evaluation input: {file}")
+            if unlabeled:
+                frame["member"] = None
             missing = {"prompt", "member"} - set(frame.columns)
             if missing:
                 raise ValueError(f"{file}: missing required columns {sorted(missing)}; "
                                  "evaluation requires explicit membership labels")
-            if frame["member"].isna().any() or not frame["member"].isin([0, 1, False, True]).all():
+            if not unlabeled and (frame["member"].isna().any() or not frame["member"].isin([0, 1, False, True]).all()):
                 raise ValueError(f"{file}: member must contain only explicit 0/1 labels")
             if frame["prompt"].isna().any():
                 raise ValueError(f"{file}: prompt contains null values")
@@ -452,6 +454,7 @@ class GenerationApplication:
         parser = argparse.ArgumentParser(description="Generate three types of responses for each prompt: Original Greedy, Perturbed Greedy, Original Random.")
         # --- All required parameters ---
         parser.add_argument("--model_path", type=str, required=True)
+        parser.add_argument("--unlabeled", action="store_true", help="Keep membership unknown for score-only datasets.")
         parser.add_argument("--data_root_dir", type=str, required=True,
                             help="A labeled .parquet/.jsonl file or a directory of labeled files.")
         parser.add_argument("--output_file", type=str, required=True)
@@ -609,7 +612,7 @@ class GenerationApplication:
                 print(f"Found {len(processed_contents)} already processed prompts, will skip automatically.")
 
         # --- 2. Load, filter and sample ---
-        df_all = load_evaluation_tasks(args.data_root_dir)
+        df_all = load_evaluation_tasks(args.data_root_dir, unlabeled=args.unlabeled)
 
         if args.subset_source:
             df_filtered = df_all[df_all['data_source'] == args.subset_source].copy()
@@ -631,7 +634,7 @@ class GenerationApplication:
             if key in selected
             and row.get("generation_schema_version") == GENERATION_SCHEMA_VERSION
             and row.get("approx_mode") == args.approx_mode
-            and row.get("ground_truth_label") == int(selected[key]["member"])
+            and row.get("ground_truth_label") == (None if args.unlabeled else int(selected[key]["member"]))
             and row.get("data_source") == selected[key]["data_source"]
         }
         existing_order = [key for key in existing_order if key in existing_by_content]
@@ -888,7 +891,7 @@ class GenerationApplication:
                         "generation_schema_version": GENERATION_SCHEMA_VERSION,
                         "approx_mode": args.approx_mode,
                         "original_user_content": content,
-                        "ground_truth_label": 1 if task["member"] else 0,
+                        "ground_truth_label": None if args.unlabeled else int(task["member"]),
                         "data_source": task["data_source"],
                     }
 
@@ -1011,9 +1014,9 @@ def process_single_output(output, tokenizer, approx_mode: str='renorm'):
     return TokenDistributionStatistics.process_single_output(output, tokenizer, approx_mode)
 
 
-def load_evaluation_tasks(data_path: str) -> pd.DataFrame:
+def load_evaluation_tasks(data_path: str, unlabeled: bool = False) -> pd.DataFrame:
     """Load explicitly labeled evaluation inputs from a file or directory."""
-    return EvaluationDataset.load_evaluation_tasks(data_path)
+    return EvaluationDataset.load_evaluation_tasks(data_path, unlabeled=unlabeled)
 
 
 def _write_generation_rows(path, rows):

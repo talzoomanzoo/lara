@@ -3,6 +3,12 @@ import os
 import json
 import argparse
 import requests
+try:
+    from .scoring_cache import post, check_budget, PerturbationBudgetExceeded
+    from .structured_output import json_array_completion, array_output_token_budget
+except ImportError:  # standalone utility
+    from scoring_cache import post, check_budget, PerturbationBudgetExceeded
+    from structured_output import json_array_completion, array_output_token_budget
 import re
 from pathlib import Path
 import time
@@ -24,6 +30,7 @@ OPENROUTER_PARAPHRASE_WORKERS = int(os.getenv("OPENROUTER_PARAPHRASE_WORKERS", "
 
 
 def _sleep_with_backoff(attempt: int) -> None:
+    check_budget()
     # Exponential backoff with jitter
     base = min(OPENROUTER_RETRY_MAX_SECONDS, OPENROUTER_RETRY_BASE_SECONDS * (2 ** attempt))
     jitter = 0.5 + random.random()  # in [0.5, 1.5)
@@ -39,7 +46,7 @@ def _openrouter_chat_completion_content(*, headers: dict, data: dict) -> str:
     last_err: Exception | None = None
     for attempt in range(OPENROUTER_MAX_RETRIES + 1):
         try:
-            response = requests.post(
+            response = post(
                 "https://openrouter.ai/api/v1/chat/completions",
                 headers=headers,
                 json=data,
@@ -59,6 +66,8 @@ def _openrouter_chat_completion_content(*, headers: dict, data: dict) -> str:
             if not isinstance(content, str) or not content.strip():
                 raise ValueError("Empty/non-string OpenRouter content")
             return content
+        except PerturbationBudgetExceeded:
+            raise
         except Exception as e:
             last_err = e
             if attempt >= OPENROUTER_MAX_RETRIES:
@@ -89,9 +98,9 @@ def _parse_json_string_array(content: str) -> list:
     return variants
 
 
-def _openrouter_batch_json_array(*, headers: dict, data: dict) -> list:
+def _openrouter_batch_json_array(*, headers: dict, data: dict, expected_count=None) -> list:
     """Call OpenRouter and parse a JSON array of strings from the response, with retries."""
-    content = _openrouter_chat_completion_content(headers=headers, data=data)
+    content = json_array_completion(_openrouter_chat_completion_content, headers=headers, data=data, expected_count=expected_count)
     try:
         return _parse_json_string_array(content)
     except json.JSONDecodeError as e:
@@ -102,7 +111,7 @@ def _openrouter_batch_json_array(*, headers: dict, data: dict) -> list:
                     f"Failed to parse JSON array from batch response after retries: {last}"
                 ) from last
             _sleep_with_backoff(attempt)
-            content = _openrouter_chat_completion_content(headers=headers, data=data)
+            content = json_array_completion(_openrouter_chat_completion_content, headers=headers, data=data, expected_count=expected_count)
             try:
                 return _parse_json_string_array(content)
             except json.JSONDecodeError as e2:
@@ -139,6 +148,8 @@ def _generate_paraphrases_parallel(
         for fut in as_completed(futures):
             try:
                 v = fut.result()
+            except PerturbationBudgetExceeded:
+                raise
             except Exception as e:
                 # Keep going; transient errors should already be retried internally.
                 continue
@@ -371,6 +382,8 @@ def _generate_question_paraphrases_parallel(
         for fut in as_completed(futures):
             try:
                 v = fut.result()
+            except PerturbationBudgetExceeded:
+                raise
             except Exception:
                 continue
             if not v:
@@ -409,8 +422,12 @@ Given an incomplete math problem with [BLANK] placeholders, create {num_variants
 4. Do NOT reveal what the blank should be
 5. Maintain all mathematical relationships and constraints
 
-Incomplete Problem:
-{incomplete_question}
+One complete input problem (JSON string, including every answer choice and numbered subpart):
+{json.dumps(incomplete_question, ensure_ascii=False)}
+
+Each output must paraphrase the ENTIRE problem, including all answer choices and subparts.
+Do not return individual answer choices as variants. Every output must preserve exactly
+{incomplete_question.lower().count('[blank]')} occurrences of the literal [BLANK] placeholder.
 
 Output ONLY a JSON array of {num_variants} strings with the paraphrased versions. Do not include explanations or notes.
 In the JSON output, escape every backslash as \\\\ (e.g. LaTeX \\frac must appear as \\\\frac inside each string).
@@ -432,10 +449,13 @@ In the JSON output, escape every backslash as \\\\ (e.g. LaTeX \\frac must appea
             }
         ],
         "temperature": 0.7,
-        "max_tokens": 2000
+        "max_tokens": array_output_token_budget([incomplete_question], copies=num_variants, minimum=2000)
     }
 
-    variants = _openrouter_batch_json_array(headers=headers, data=data)
+    variants = _openrouter_batch_json_array(headers=headers, data=data, expected_count=num_variants)
+    expected_blanks = incomplete_question.lower().count("[blank]")
+    if any(variant.lower().count("[blank]") != expected_blanks for variant in variants):
+        raise ValueError("Paraphrase changed the number of [BLANK] placeholders")
     return variants[:num_variants]
 
 
@@ -456,8 +476,11 @@ create {num_variants} paraphrased versions that:
 2. Use different wording and phrasing while maintaining mathematical meaning
 3. Keep the same structure and logical flow
 
-Problem:
-{question}
+One complete input problem (JSON string, including every answer choice and numbered subpart):
+{json.dumps(question, ensure_ascii=False)}
+
+Each output must paraphrase the ENTIRE problem, including all answer choices and subparts.
+Do not return individual answer choices as variants.
 
 Output ONLY a JSON array of {num_variants} strings with the paraphrased versions. Do not include explanations.
 In the JSON output, escape every backslash as \\\\ (e.g. LaTeX \\frac must appear as \\\\frac inside each string).
@@ -474,10 +497,10 @@ In the JSON output, escape every backslash as \\\\ (e.g. LaTeX \\frac must appea
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.7,
-        "max_tokens": 2000,
+        "max_tokens": array_output_token_budget([question], copies=num_variants, minimum=2000),
     }
 
-    variants = _openrouter_batch_json_array(headers=headers, data=data)
+    variants = _openrouter_batch_json_array(headers=headers, data=data, expected_count=num_variants)
     return variants[:num_variants]
 
 
@@ -536,6 +559,8 @@ def generate_incomplete_variants(incomplete_question, num_variants=5, model="ope
         if reordered != incomplete_question and len(variants) < num_variants:
             variants.append(reordered)
             strategies.append("clause_reorder")
+    except PerturbationBudgetExceeded:
+        raise
     except Exception as e:
         print(f"Warning: Failed to reorder clauses: {e}")
     
@@ -545,6 +570,8 @@ def generate_incomplete_variants(incomplete_question, num_variants=5, model="ope
         if cleaned != incomplete_question and len(variants) < num_variants:
             variants.append(cleaned)
             strategies.append("remove_redundant")
+    except PerturbationBudgetExceeded:
+        raise
     except Exception as e:
         print(f"Warning: Failed to remove redundant phrasing: {e}")
     
@@ -554,6 +581,8 @@ def generate_incomplete_variants(incomplete_question, num_variants=5, model="ope
         if formatted != incomplete_question and len(variants) < num_variants:
             variants.append(formatted)
             strategies.append("formatting")
+    except PerturbationBudgetExceeded:
+        raise
     except Exception as e:
         print(f"Warning: Failed to apply formatting changes: {e}")
     
@@ -633,6 +662,8 @@ def main():
     try:
         questions = load_incomplete_questions(args.input)
         print(f"Found {len(questions)} incomplete question(s)")
+    except PerturbationBudgetExceeded:
+        raise
     except Exception as e:
         print(f"Error loading input file: {e}")
         import traceback
@@ -675,6 +706,8 @@ def main():
                 existing_entries = json.load(f)
                 if not isinstance(existing_entries, list):
                     existing_entries = []
+        except PerturbationBudgetExceeded:
+            raise
         except Exception:
             # If reading/parsing fails, start fresh
             existing_entries = []
@@ -763,6 +796,8 @@ def main():
                 print(f"\n  ↳ Saved/updated JSON entry for question {question_idx} in {args.output}")
             print(f"\n✓ Successfully processed question {question_idx}")
             
+        except PerturbationBudgetExceeded:
+            raise
         except Exception as e:
             print(f"\n✗ Error generating variants for question {question_idx}: {e}")
             import traceback

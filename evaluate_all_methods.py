@@ -703,12 +703,15 @@ class DetectorEvaluationApplication:
                             choices=["all", "ppl", "mink", "mink_plus_plus", "recall", "cdd",
                                      "self_critique", "self_critique_ablation", "lara", "self_critique_lara"],
                             help="Run selected detectors; lara includes RSM, RSI, DC and combined scores.")
+        parser.add_argument("--scores_only", action="store_true", help="Summarize score distributions without membership metrics.")
         parser.add_argument("--resume", action="store_true", help="Resume raw per-sample/layer scores after interruption")
         parser.add_argument("--mink_ratio", type=float, default=0.2, help="Percentage k for Min-K% method. The default setting in original paper")
         parser.add_argument("--rep_stiff_model_name", type=str, default=None,
                             help="Model name/path for RepStiff embeddings.")
         parser.add_argument("--rep_stiff_max_workers", type=int, default=None,
                             help="Max concurrent OpenRouter calls for RepStiff.")
+        parser.add_argument("--rep_stiff_cache_only", action="store_true",
+                            help="Use cached question perturbations only; missing perturbations produce missing scores without API calls.")
         parser.add_argument("--rep_stiff_layers", type=str, default="early,mid,late",
                             help="Comma-separated RepStiff layers (e.g., early,mid,late).")
         parser.add_argument("--rep_stiff_scores_json", type=str, default=None,
@@ -857,24 +860,38 @@ class DetectorEvaluationApplication:
                     if rep_stiff_layers:
                         rep_stiff_scores_list.append(cached["representation"])
                     continue
+                if args.scores_only:
+                    data_item["ground_truth_label"] = None
                 scores = {
                     "ground_truth_label": data_item['ground_truth_label'],
                     "data_source": data_item.get('data_source', 'unknown'),
                     "original_user_content": data_item.get('original_user_content')
                 }
+                if args.scores_only:
+                    scores.update({key: data_item.get(key) for key in
+                                   ("sample_id", "dataset", "source_row", "year", "license_name", "subject")})
                 if cached:
                     scores.update(cached["scores"])
-                for layer_name, detector in rep_stiff_detectors.items():
-                    layer_columns = [f"rep_stiff_{metric}_{layer_name}_score"
-                                     for metric in ("rsi", "rsm", "directional_collapse")]
-                    if all(column in scores for column in layer_columns):
-                        continue
-                    rep_stiff_scores, _paths = detector.calculate_scores(data_item)
-                    scores[f"rep_stiff_rsi_{layer_name}_score"] = rep_stiff_scores.get("rsi_score")
-                    scores[f"rep_stiff_rsm_{layer_name}_score"] = rep_stiff_scores.get("rsm_score")
-                    scores[f"rep_stiff_directional_collapse_{layer_name}_score"] = rep_stiff_scores.get("directional_collapse_score")
-                    if progress:
-                        progress.save(sample_key, scores)
+                from detectors.utils.scoring_cache import sample_scope
+                with sample_scope(max_requests=0 if args.rep_stiff_cache_only else 24) as sample_work:
+                    for layer_name, detector in rep_stiff_detectors.items():
+                        layer_columns = [f"rep_stiff_{metric}_{layer_name}_score"
+                                         for metric in ("rsi", "rsm", "directional_collapse")]
+                        if all(column in scores for column in layer_columns):
+                            continue
+                        rep_stiff_scores, _paths = detector.calculate_scores(data_item)
+                        scores[f"rep_stiff_rsi_{layer_name}_score"] = rep_stiff_scores.get("rsi_score")
+                        scores[f"rep_stiff_rsm_{layer_name}_score"] = rep_stiff_scores.get("rsm_score")
+                        scores[f"rep_stiff_directional_collapse_{layer_name}_score"] = rep_stiff_scores.get("directional_collapse_score")
+                        if progress:
+                            progress.save(sample_key, scores)
+
+                if rep_stiff_detectors:
+                    import time
+                    print(f"LaRA sample {data_item.get('sample_id', sample_key)}: "
+                          f"API requests={sample_work['max_requests'] - sample_work['remaining']}, "
+                          f"unique model inputs={len(sample_work['representations'])}, "
+                          f"elapsed={time.monotonic() - sample_work['started']:.1f}s", flush=True)
 
                 if args.rep_stiff_combined_weights or args.rep_stiff_combined_fixed:
                     layer_features = {}
@@ -983,6 +1000,24 @@ class DetectorEvaluationApplication:
             y_true = df_method['ground_truth_label'].values
             y_scores = df_method[method_name].values * direction
 
+            if args.scores_only:
+                def describe(values):
+                    values = pd.to_numeric(values, errors="coerce")
+                    values = values[np.isfinite(values)]
+                    return {"count": int(len(values)),
+                            "mean": float(values.mean()) if len(values) else None,
+                            "median": float(values.median()) if len(values) else None,
+                            "std": float(values.std(ddof=0)) if len(values) else None}
+                final_evaluation[method_name] = {
+                    "raw_scores": describe(df_scores[method_name]),
+                    "missing_count": int((~np.isfinite(pd.to_numeric(df_scores[method_name], errors="coerce"))).sum()),
+                    "direction": direction,
+                    "breakdown_by_source": {
+                        str(source): describe(group[method_name])
+                        for source, group in df_scores.groupby("data_source")},
+                    "membership_metrics": None,
+                }
+                continue
             overall_perf = evaluate_performance_pop(y_true, y_scores)
 
             breakdown, mean_auc = evaluate_by_source(df_method, method_name, direction)
